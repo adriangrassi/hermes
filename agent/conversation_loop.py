@@ -1084,6 +1084,22 @@ def run_conversation(
         approx_request_tokens = estimate_request_tokens_rough(
             api_messages, tools=agent.tools or None
         )
+        # [ctx-compare] Stash Hermes's own estimate of the outgoing request size
+        # (pre-proxy "thinks" number) so the runtime footer can show it next to
+        # the real post-proxy server count (last_prompt_tokens).
+        agent._last_logical_request_tokens = approx_request_tokens
+        try:
+            status_owner = getattr(agent, "status_owner", None)
+            if status_owner is not None:
+                status_owner._live_request_context_tokens = approx_request_tokens
+                baseline = getattr(status_owner, "_prompt_context_start_tokens", None)
+                if baseline is not None:
+                    status_owner._live_request_context_delta = max(0, approx_request_tokens - int(baseline))
+                invalidator = getattr(agent, "status_invalidator", None)
+                if callable(invalidator):
+                    invalidator()
+        except Exception:
+            pass
 
         _runtime_context_error = _ollama_context_limit_error(
             agent, approx_request_tokens
@@ -4668,6 +4684,7 @@ def run_conversation(
         "completion_tokens": agent.session_completion_tokens,
         "total_tokens": agent.session_total_tokens,
         "last_prompt_tokens": getattr(agent.context_compressor, "last_prompt_tokens", 0) or 0,
+        "logical_prompt_tokens": getattr(agent, "_last_logical_request_tokens", 0) or 0,
         "estimated_cost_usd": agent.session_estimated_cost_usd,
         "cost_status": agent.session_cost_status,
         "cost_source": agent.session_cost_source,

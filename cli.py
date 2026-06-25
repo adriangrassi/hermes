@@ -3289,8 +3289,18 @@ class HermesCLI:
         # frozen when the agent thread completes, displayed in the status bar.
         self._prompt_start_time: Optional[float] = None  # time.time() when turn started
         self._prompt_duration: float = 0.0  # frozen duration of last completed turn
+        # Live context counter override. The compressor's last_prompt_tokens is
+        # only finalized after an API call returns, so without these fields the
+        # status bar lags behind during tool/API continuation turns. The agent
+        # updates these as soon as each request is built.
+        self._prompt_context_start_tokens: Optional[int] = None
+        self._last_context_token_delta: int = 0
+        self._last_context_tokens_seen: Optional[int] = None
+        self._live_request_context_tokens: Optional[int] = None
+        self._live_request_context_delta: Optional[int] = None
         # Initialize SQLite session store early so /title works before first message
         self._session_db = None
+
         try:
             from hermes_state import SessionDB
             self._session_db = SessionDB()
@@ -3686,10 +3696,27 @@ class HermesCLI:
             if context_length < 0:
                 context_length = 0
             snapshot["context_tokens"] = context_tokens
+            # [ctx-compare] Real post-proxy server count (last_prompt_tokens),
+            # captured BEFORE the live/logical estimate overwrites context_tokens
+            # below — so the status bar can show "Hermes thinks vs GPU actual".
+            snapshot["real_context_tokens"] = context_tokens
             snapshot["context_length"] = context_length or None
             snapshot["compressions"] = getattr(compressor, "compression_count", 0) or 0
             if context_length:
                 snapshot["context_percent"] = max(0, min(100, round((context_tokens / context_length) * 100)))
+
+        live_context_tokens = getattr(self, "_live_request_context_tokens", None)
+        live_context_delta = getattr(self, "_live_request_context_delta", None)
+        if isinstance(live_context_tokens, int) and live_context_tokens >= 0:
+            snapshot["context_tokens"] = live_context_tokens
+            self._last_context_tokens_seen = live_context_tokens
+            if snapshot["context_length"]:
+                snapshot["context_percent"] = max(
+                    0,
+                    min(100, round((live_context_tokens / snapshot["context_length"]) * 100)),
+                )
+        if isinstance(live_context_delta, int) and live_context_delta >= 0:
+            self._last_context_token_delta = live_context_delta
 
         return snapshot
 
@@ -3924,6 +3951,8 @@ class HermesCLI:
 
             compressions = snapshot.get("compressions", 0)
             parts = [f"⚕ {snapshot['model_short']}", context_label, percent_label]
+            _real_ctx = snapshot.get("real_context_tokens", 0) or 0
+            parts.append(f"GPU {format_token_count_compact(_real_ctx)}")
             if compressions:
                 parts.append(f"🗜️ {compressions}")
             bg_count = snapshot.get("active_background_tasks", 0)
@@ -4019,6 +4048,9 @@ class HermesCLI:
                         ("class:status-bar-dim", " "),
                         (bar_style, percent_label),
                     ]
+                    _real_ctx = snapshot.get("real_context_tokens", 0) or 0
+                    frags.append(("class:status-bar-dim", " │ "))
+                    frags.append(("class:status-bar-strong", f"GPU {format_token_count_compact(_real_ctx)}"))
                     if compressions:
                         frags.append(("class:status-bar-dim", " │ "))
                         frags.append((self._compression_count_style(compressions), f"🗜️ {compressions}"))
@@ -5145,6 +5177,11 @@ class HermesCLI:
                 stream_delta_callback=self._stream_delta if self.streaming_enabled else None,
                 tool_gen_callback=self._on_tool_gen_start if self.streaming_enabled else None,
             )
+            # Expose live status hooks so the agent can update the context
+            # counter as soon as each API request is built, instead of only
+            # after the whole turn finishes.
+            self.agent.status_owner = self
+            self.agent.status_invalidator = lambda: self._invalidate(min_interval=0.0)
             # Store reference for atexit memory provider shutdown
             global _active_agent_ref
             _active_agent_ref = self.agent
@@ -12292,6 +12329,10 @@ class HermesCLI:
             # finishes; reset on the next turn.
             self._prompt_start_time = time.time()
             self._prompt_duration = 0.0
+            self._prompt_context_start_tokens = getattr(self, "_last_context_tokens_seen", None)
+            self._last_context_token_delta = 0
+            self._live_request_context_tokens = None
+            self._live_request_context_delta = None
             agent_thread = threading.Thread(target=run_agent, daemon=True)
             agent_thread.start()
 
@@ -12373,6 +12414,8 @@ class HermesCLI:
             if self._prompt_start_time is not None:
                 self._prompt_duration = max(0.0, time.time() - self._prompt_start_time)
                 self._prompt_start_time = None
+            self._live_request_context_tokens = None
+            self._live_request_context_delta = None
 
             # Proactively clean up async clients whose event loop is dead.
             # The agent thread may have created AsyncOpenAI clients bound

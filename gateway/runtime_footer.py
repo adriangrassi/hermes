@@ -88,12 +88,18 @@ def resolve_footer_config(
     return resolved
 
 
+def _fmt_k(n: int) -> str:
+    """Compact token count: 14200 -> '14.2k', 512 -> '512'."""
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(int(n))
+
+
 def format_runtime_footer(
     *,
     model: Optional[str],
     context_tokens: int,
     context_length: Optional[int],
     cwd: Optional[str] = None,
+    logical_tokens: int = 0,
     fields: Iterable[str] = _DEFAULT_FIELDS,
 ) -> str:
     """Render the footer line, or return "" if no fields have data.
@@ -111,6 +117,17 @@ def format_runtime_footer(
             if context_length and context_length > 0 and context_tokens >= 0:
                 pct = max(0, min(100, round((context_tokens / context_length) * 100)))
                 parts.append(f"{pct}%")
+        elif field == "context_compare":
+            # "thinks vs actual": Hermes's own estimate of the outgoing request
+            # (logical_tokens, pre-proxy) next to the real server-reported count
+            # (context_tokens = last_prompt_tokens, post-proxy compression).
+            if logical_tokens and logical_tokens > 0 and context_tokens and context_tokens > 0:
+                saved = max(0, round((1 - context_tokens / logical_tokens) * 100))
+                parts.append(f"ctx Hermes {_fmt_k(logical_tokens)} → GPU {_fmt_k(context_tokens)} (-{saved}%)")
+            elif context_tokens and context_tokens > 0:
+                parts.append(f"GPU {_fmt_k(context_tokens)}")
+            elif logical_tokens and logical_tokens > 0:
+                parts.append(f"Hermes {_fmt_k(logical_tokens)}")
         elif field == "cwd":
             rel = _home_relative_cwd(cwd or os.environ.get("TERMINAL_CWD", ""))
             if rel:
@@ -130,6 +147,7 @@ def build_footer_line(
     context_tokens: int,
     context_length: Optional[int],
     cwd: Optional[str] = None,
+    logical_tokens: int = 0,
 ) -> str:
     """Top-level entry point used by gateway/run.py.
 
@@ -145,5 +163,6 @@ def build_footer_line(
         context_tokens=context_tokens,
         context_length=context_length,
         cwd=cwd,
+        logical_tokens=logical_tokens,
         fields=cfg.get("fields") or _DEFAULT_FIELDS,
     )

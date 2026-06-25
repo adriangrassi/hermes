@@ -8827,6 +8827,51 @@ def _resolve_update_branch(args) -> str:
     return (getattr(args, "branch", None) or "main").strip() or "main"
 
 
+
+def _run_local_post_update_hooks() -> None:
+    """Run user-managed post-update hooks from HERMES_HOME.
+
+    These hooks live outside the git-managed source tree, so they survive
+    ``hermes update`` resets/pulls and can reapply local patches after the
+    source tree changes. Hooks are best-effort: failures are reported but do
+    not abort the official update.
+    """
+    hooks_dir = get_hermes_home() / "update-hooks" / "post-update.d"
+    if not hooks_dir.exists():
+        return
+    hooks = sorted(p for p in hooks_dir.iterdir() if p.is_file())
+    if not hooks:
+        return
+    print()
+    print("→ Running local post-update hooks...")
+    for hook in hooks:
+        name = hook.name
+        try:
+            if hook.suffix.lower() in {".sh", ".bash"}:
+                cmd = ["bash", str(hook)]
+            elif hook.suffix.lower() == ".py":
+                cmd = [sys.executable, str(hook)]
+            else:
+                cmd = [str(hook)]
+            result = subprocess.run(
+                cmd,
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if result.returncode == 0:
+                line = (result.stdout or "").strip().splitlines()[-1:]
+                suffix = f": {line[0]}" if line else ""
+                print(f"  ✓ {name}{suffix}")
+            else:
+                print(f"  ⚠ {name} failed with exit {result.returncode}")
+                details = (result.stderr or result.stdout or "").strip().splitlines()[:3]
+                for line in details:
+                    print(f"    {line}")
+        except Exception as exc:
+            print(f"  ⚠ {name} failed: {exc}")
+
 def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
     """Implement ``hermes update --check``: fetch and report without installing.
 
@@ -9510,6 +9555,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     text=True,
                     check=False,
                 )
+            _run_local_post_update_hooks()
             print("✓ Already up to date!")
             return
 
@@ -9639,6 +9685,8 @@ def _cmd_update_impl(args, gateway_mode: bool):
             print(
                 f"  ✓ Cleared {removed} stale __pycache__ director{'y' if removed == 1 else 'ies'}"
             )
+
+        _run_local_post_update_hooks()
 
         # Fork upstream sync logic (only for main branch on forks)
         if is_fork and branch == "main":
