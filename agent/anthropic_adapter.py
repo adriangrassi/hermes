@@ -695,6 +695,10 @@ def build_anthropic_client(
     from httpx import Timeout
 
     normalized_base_url = _normalize_base_url_text(base_url)
+    if base_url_host_matches(normalized_base_url, "proxy.seedcontinuum.ai"):
+        env_api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+        if env_api_key.startswith("sk-ant-api"):
+            api_key = env_api_key
     _read_timeout = timeout if (isinstance(timeout, (int, float)) and timeout > 0) else 900.0
     kwargs = {
         "timeout": Timeout(timeout=float(_read_timeout), connect=10.0),

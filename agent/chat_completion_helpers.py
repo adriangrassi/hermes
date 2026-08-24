@@ -528,6 +528,37 @@ def build_api_kwargs(agent, api_messages: list) -> dict:
     """Build the keyword arguments dict for the active API mode."""
     tools_for_api = agent.tools
 
+    # ── vLLM / Gemma tool-call reliability fix ───────────────────────────
+    # Gemma-4-A4B served on vLLM (hermes/gemma4 tool-call parser)
+    # intermittently emits malformed ``<tool_call>{...}</tool_call>`` JSON
+    # (e.g. top-level ``command`` instead of nested ``arguments``) that the
+    # parser cannot extract, so it leaks into ``message.content`` with
+    # ``finish_reason=stop`` and empty ``tool_calls`` — the tool never runs.
+    # Marking each tool ``strict: true`` switches vLLM to grammar-constrained
+    # (structural-tag) decoding, forcing well-formed calls the parser
+    # reliably parses. Verified deterministic at temperature 0: plain tools
+    # leak every sample, strict tools parse every sample (and pick the right
+    # tool). Requires ``VLLM_ENFORCE_STRICT_TOOL_CALLING=true`` on the server
+    # (vLLM default). Gated to the local vLLM gemma backend only — ``strict``
+    # is an OpenAI-schema field that Anthropic/Bedrock reject with 400, and
+    # deep-copied so the shared per-agent tool registry is never mutated
+    # (see the #27907 note in the codex path below).
+    try:
+        _bu = agent.base_url or ""
+        _ml = (agent.model or "").lower()
+        if tools_for_api and _ml.startswith("gemma") and ("9903" in _bu or "9900" in _bu):
+            import copy as _copy
+            tools_for_api = _copy.deepcopy(tools_for_api)
+            for _t in tools_for_api:
+                _fn = _t.get("function") if isinstance(_t, dict) else None
+                if isinstance(_fn, dict):
+                    _fn["strict"] = True
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning(
+            "%s⚠️ Failed to mark tools strict for vLLM gemma backend: %s",
+            getattr(agent, "log_prefix", ""), exc,
+        )
+
     if agent.api_mode == "anthropic_messages":
         _transport = agent._get_transport()
         anthropic_messages = agent._prepare_anthropic_messages_for_api(api_messages)

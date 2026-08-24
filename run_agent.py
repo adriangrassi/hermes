@@ -595,6 +595,10 @@ class AIAgent:
         self.session_output_tokens = 0
         self.session_prompt_tokens = 0
         self.session_completion_tokens = 0
+        self.session_completion_seconds = 0.0
+        # H-1: decode-only counterpart of session_completion_seconds (excludes
+        # prefill/TTFT). Legacy field above is untouched.
+        self.session_decode_seconds = 0.0
         self.session_cache_read_tokens = 0
         self.session_cache_write_tokens = 0
         self.session_reasoning_tokens = 0

@@ -734,7 +734,16 @@ def init_agent(
                 from agent.auxiliary_client import _codex_cloudflare_headers
                 client_kwargs["default_headers"] = _codex_cloudflare_headers(api_key)
             elif base_url_host_matches(effective_base, "proxy.seedcontinuum.ai"):
-                _q2_proxy_key = os.getenv("Q2_PROXY_API_KEY") or api_key
+                _q2_proxy_key = os.getenv("Q2_PROXY_API_KEY")
+                if not _q2_proxy_key:
+                    try:
+                        from hermes_cli.config import load_config as _load_q2_cfg
+                        _q2_headers = (_load_q2_cfg().get("model") or {}).get("default_headers") or {}
+                        if isinstance(_q2_headers, dict):
+                            _q2_proxy_key = _q2_headers.get("X-Q2-Proxy-Key") or _q2_headers.get("x-q2-proxy-key")
+                    except Exception:
+                        _q2_proxy_key = None
+                _q2_proxy_key = _q2_proxy_key or api_key
                 client_kwargs["default_headers"] = {"X-Q2-Proxy-Key": _q2_proxy_key}
             elif "default_headers" not in client_kwargs:
                 # Fall back to profile.default_headers for providers that
@@ -1546,6 +1555,10 @@ def init_agent(
     # Cumulative token usage for the session
     agent.session_prompt_tokens = 0
     agent.session_completion_tokens = 0
+    agent.session_completion_seconds = 0.0
+    # H-1: decode-only counterpart of session_completion_seconds (excludes
+    # prefill/TTFT). Must stay in sync with reset_session_state() in run_agent.py.
+    agent.session_decode_seconds = 0.0
     agent.session_total_tokens = 0
     agent.session_api_calls = 0
     agent.session_input_tokens = 0

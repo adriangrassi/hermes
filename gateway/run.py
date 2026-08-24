@@ -9416,6 +9416,12 @@ class GatewayRunner:
                     context_length=agent_result.get("context_length") or None,
                     cwd=os.environ.get("TERMINAL_CWD", ""),
                     logical_tokens=agent_result.get("logical_prompt_tokens", 0) or 0,
+                    last_completion_tokens=agent_result.get("last_completion_tokens", 0) or 0,
+                    last_api_duration=agent_result.get("last_api_duration", 0.0) or 0.0,
+                    last_decode_duration=agent_result.get("last_decode_duration", 0.0) or 0.0,
+                    session_completion_tokens=agent_result.get("output_tokens", 0) or 0,
+                    session_completion_seconds=agent_result.get("session_completion_seconds", 0.0) or 0.0,
+                    session_decode_seconds=agent_result.get("session_decode_seconds", 0.0) or 0.0,
                 )
             except Exception as _footer_err:
                 logger.debug("runtime_footer build failed: %s", _footer_err)
@@ -18023,13 +18029,22 @@ class GatewayRunner:
             _input_toks = 0
             _output_toks = 0
             _context_length = 0
+            _last_completion_toks = 0
             _agent = agent_holder[0]
             if _agent and hasattr(_agent, "context_compressor"):
                 _last_prompt_toks = getattr(_agent.context_compressor, "last_prompt_tokens", 0)
                 _input_toks = getattr(_agent, "session_prompt_tokens", 0)
                 _output_toks = getattr(_agent, "session_completion_tokens", 0)
                 _context_length = getattr(_agent.context_compressor, "context_length", 0) or 0
+                _last_completion_toks = getattr(_agent.context_compressor, "last_completion_tokens", 0) or 0
             _resolved_model = getattr(_agent, "model", None) if _agent else None
+            _last_api_duration = getattr(_agent, "last_api_duration", 0.0) if _agent else 0.0
+            _session_completion_seconds = getattr(_agent, "session_completion_seconds", 0.0) if _agent else 0.0
+            # H-1: decode-only (excludes prefill/TTFT) counterparts, used by
+            # the tok_s / tok_s_session_avg footer fields instead of the
+            # whole-call durations above.
+            _last_decode_duration = getattr(_agent, "last_decode_duration", 0.0) if _agent else 0.0
+            _session_decode_seconds = getattr(_agent, "session_decode_seconds", 0.0) if _agent else 0.0
 
             if not final_response:
                 error_msg = f"⚠️ {result['error']}" if result.get("error") else ""
@@ -18051,6 +18066,11 @@ class GatewayRunner:
                     "output_tokens": _output_toks,
                     "model": _resolved_model,
                     "context_length": _context_length,
+                    "last_completion_tokens": _last_completion_toks,
+                    "last_api_duration": _last_api_duration,
+                    "session_completion_seconds": _session_completion_seconds,
+                    "last_decode_duration": _last_decode_duration,
+                    "session_decode_seconds": _session_decode_seconds,
                 }
             
             # Scan tool results for MEDIA:<path> tags that need to be delivered
@@ -18210,8 +18230,13 @@ class GatewayRunner:
                 "session_id": effective_session_id,
                 "response_previewed": result.get("response_previewed", False),
                 "response_transformed": result.get("response_transformed", False),
+                "last_completion_tokens": _last_completion_toks,
+                "last_api_duration": _last_api_duration,
+                "session_completion_seconds": _session_completion_seconds,
+                "last_decode_duration": _last_decode_duration,
+                "session_decode_seconds": _session_decode_seconds,
             }
-        
+
         # Start progress message sender if enabled
         progress_task = None
         if tool_progress_enabled:

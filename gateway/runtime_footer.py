@@ -10,6 +10,7 @@ Config (``~/.hermes/config.yaml``)::
       runtime_footer:
         enabled: true                       # off by default
         fields: [model, context_pct, cwd]   # order shown; drop any to hide
+        # also available: context_compare, tok_s, tok_s_session_avg, tok_s_lifetime_avg
 
 Per-platform overrides live under ``display.platforms.<platform>.runtime_footer``.
 Users can toggle the global setting with ``/footer on|off`` from both the CLI
@@ -18,18 +19,95 @@ and any gateway platform.
 The footer is appended to the final response text in ``gateway/run.py`` right
 before returning the response to the adapter send path — so it only lands on
 the final message a user sees, not on tool-progress updates or streaming
-partials.  When streaming is on and the final text has already been delivered
-piecemeal, the footer is sent as a separate trailing message via
-``send_trailing_footer()``.
+partials.  (NOTE: an earlier version of this docstring described a separate
+``send_trailing_footer()`` path for streaming — no such function exists in
+the codebase; ``gateway/run.py`` has exactly one footer-injection site. See
+H-1 investigation.)
+
+``tok_s`` / ``tok_s_session_avg`` / ``tok_s_lifetime_avg`` measure
+decode-only throughput (first streamed token to end of turn), not
+completion_tokens / total-call-time — prefill/TTFT is excluded (H-1).
 """
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Any, Iterable, Optional
 
 _DEFAULT_FIELDS: tuple[str, ...] = ("model", "context_pct", "cwd")
 _SEP = " · "
+
+
+def _lifetime_stats_path():
+    from hermes_constants import get_hermes_home
+    return get_hermes_home() / "lifetime_tok_stats.json"
+
+
+def _update_and_read_lifetime_toks(tokens: int, seconds: float) -> tuple[int, float]:
+    """Add this turn's (tokens, seconds) to the persisted lifetime totals and
+    return the new totals.  Best-effort: a stats read/write failure should
+    never break a reply, so any error just falls back to this turn's numbers.
+
+    LEGACY (wall-clock, includes prefill/TTFT). No longer called from
+    ``format_runtime_footer`` — superseded by
+    ``_update_and_read_lifetime_decode_toks`` (decode-only, see H-1). Kept
+    as-is, along with the ``tokens``/``seconds`` keys it maintains in the
+    stats file, so historical data isn't lost or silently repurposed.
+    """
+    path = _lifetime_stats_path()
+    total_tokens, total_seconds = 0, 0.0
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        total_tokens = int(data.get("tokens", 0))
+        total_seconds = float(data.get("seconds", 0.0))
+    except Exception:
+        pass
+    total_tokens += max(0, int(tokens))
+    total_seconds += max(0.0, float(seconds))
+    try:
+        tmp = str(path) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"tokens": total_tokens, "seconds": total_seconds}, f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+    return total_tokens, total_seconds
+
+
+def _update_and_read_lifetime_decode_toks(tokens: int, decode_seconds: float) -> tuple[int, float]:
+    """Add this turn's (tokens, decode_seconds) to the persisted lifetime
+    decode-only totals and return the new totals.
+
+    Stored under separate ``decode_tokens``/``decode_seconds`` keys in the
+    same stats file as the legacy wall-clock totals (``tokens``/``seconds``,
+    see ``_update_and_read_lifetime_toks``) — those legacy keys are read
+    back and re-written untouched so this starts a fresh decode-only series
+    without clobbering history. Best-effort: a stats read/write failure
+    should never break a reply.
+    """
+    path = _lifetime_stats_path()
+    data: dict = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    total_tokens = int(data.get("decode_tokens", 0) or 0)
+    total_seconds = float(data.get("decode_seconds", 0.0) or 0.0)
+    total_tokens += max(0, int(tokens))
+    total_seconds += max(0.0, float(decode_seconds))
+    data["decode_tokens"] = total_tokens
+    data["decode_seconds"] = total_seconds
+    try:
+        tmp = str(path) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+    return total_tokens, total_seconds
 
 
 def _home_relative_cwd(cwd: str) -> str:
@@ -100,12 +178,25 @@ def format_runtime_footer(
     context_length: Optional[int],
     cwd: Optional[str] = None,
     logical_tokens: int = 0,
+    last_completion_tokens: int = 0,
+    last_api_duration: float = 0.0,
+    last_decode_duration: float = 0.0,
+    session_completion_tokens: int = 0,
+    session_completion_seconds: float = 0.0,
+    session_decode_seconds: float = 0.0,
     fields: Iterable[str] = _DEFAULT_FIELDS,
 ) -> str:
     """Render the footer line, or return "" if no fields have data.
 
     Fields are skipped silently when their underlying data is missing — a
     partially-populated footer is better than a line with ``?%`` or empty slots.
+
+    ``tok_s`` / ``tok_s_session_avg`` / ``tok_s_lifetime_avg`` measure
+    decode-only speed (``last_decode_duration`` / ``session_decode_seconds``
+    — wall time from first streamed token to end of turn), excluding
+    prefill/TTFT (see H-1).  ``last_api_duration`` / ``session_completion_seconds``
+    (whole-call wall time) are still accepted for back-compat but no longer
+    drive these fields.
     """
     parts: list[str] = []
     for field in fields:
@@ -132,6 +223,17 @@ def format_runtime_footer(
             rel = _home_relative_cwd(cwd or os.environ.get("TERMINAL_CWD", ""))
             if rel:
                 parts.append(rel)
+        elif field == "tok_s":
+            if last_completion_tokens > 0 and last_decode_duration > 0:
+                parts.append(f"{last_completion_tokens / last_decode_duration:.1f}t/s")
+        elif field == "tok_s_session_avg":
+            if session_completion_tokens > 0 and session_decode_seconds > 0:
+                parts.append(f"sess {session_completion_tokens / session_decode_seconds:.1f}")
+        elif field == "tok_s_lifetime_avg":
+            if last_completion_tokens > 0 and last_decode_duration > 0:
+                life_tokens, life_seconds = _update_and_read_lifetime_decode_toks(last_completion_tokens, last_decode_duration)
+                if life_tokens > 0 and life_seconds > 0:
+                    parts.append(f"life {life_tokens / life_seconds:.1f}")
         # Unknown field names are silently ignored.
 
     if not parts:
@@ -148,6 +250,12 @@ def build_footer_line(
     context_length: Optional[int],
     cwd: Optional[str] = None,
     logical_tokens: int = 0,
+    last_completion_tokens: int = 0,
+    last_api_duration: float = 0.0,
+    last_decode_duration: float = 0.0,
+    session_completion_tokens: int = 0,
+    session_completion_seconds: float = 0.0,
+    session_decode_seconds: float = 0.0,
 ) -> str:
     """Top-level entry point used by gateway/run.py.
 
@@ -164,5 +272,11 @@ def build_footer_line(
         context_length=context_length,
         cwd=cwd,
         logical_tokens=logical_tokens,
+        last_completion_tokens=last_completion_tokens,
+        last_api_duration=last_api_duration,
+        last_decode_duration=last_decode_duration,
+        session_completion_tokens=session_completion_tokens,
+        session_completion_seconds=session_completion_seconds,
+        session_decode_seconds=session_decode_seconds,
         fields=cfg.get("fields") or _DEFAULT_FIELDS,
     )

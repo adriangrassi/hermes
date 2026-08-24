@@ -1292,6 +1292,25 @@ def run_conversation(
                     if agent.thinking_callback:
                         agent.thinking_callback("")
 
+                # H-1: capture the wall-clock time of the first
+                # content-bearing chunk (text/reasoning/tool-call delta) so
+                # tok/s can be computed over decode time only, excluding
+                # prefill/TTFT. ``on_first_delta`` already fires exactly
+                # once, at that first chunk, across every streaming
+                # api_mode (chat_completions, anthropic_messages,
+                # codex_responses, bedrock_converse) — see
+                # ``_fire_first_delta``/``_fire_first`` in
+                # agent/chat_completion_helpers.py. Non-streaming calls and
+                # streams with zero content chunks never invoke this, so
+                # ``_first_chunk_time["t"]`` stays None and the fallback
+                # below uses the whole-call duration instead.
+                _first_chunk_time = {"t": None}
+
+                def _on_first_delta():
+                    if _first_chunk_time["t"] is None:
+                        _first_chunk_time["t"] = time.time()
+                    _stop_spinner()
+
                 _use_streaming = True
                 # Provider signaled "stream not supported" on a previous
                 # attempt — switch to non-streaming for the rest of this
@@ -1318,13 +1337,28 @@ def run_conversation(
 
                 if _use_streaming:
                     response = agent._interruptible_streaming_api_call(
-                        api_kwargs, on_first_delta=_stop_spinner
+                        api_kwargs, on_first_delta=_on_first_delta
                     )
                 else:
                     response = agent._interruptible_api_call(api_kwargs)
-                
-                api_duration = time.time() - api_start_time
-                
+
+                api_end_time = time.time()
+                api_duration = api_end_time - api_start_time
+
+                # H-1: decode-only duration, excluding prefill/TTFT. Falls
+                # back to the whole-call duration (and is flagged as such)
+                # when no first-chunk timestamp was captured — non-streaming
+                # calls, or a streamed response with no content/reasoning/
+                # tool-call deltas at all.
+                if _first_chunk_time["t"] is not None:
+                    agent.last_api_ttft = max(0.0, _first_chunk_time["t"] - api_start_time)
+                    agent.last_decode_duration = max(0.0, api_end_time - _first_chunk_time["t"])
+                    agent.last_decode_is_fallback = False
+                else:
+                    agent.last_api_ttft = None
+                    agent.last_decode_duration = api_duration
+                    agent.last_decode_is_fallback = True
+
                 # Stop thinking spinner silently -- the response box or tool
                 # execution messages that follow are more informative.
                 if thinking_spinner:
@@ -1886,6 +1920,12 @@ def run_conversation(
 
                     agent.session_prompt_tokens += prompt_tokens
                     agent.session_completion_tokens += completion_tokens
+                    agent.session_completion_seconds += api_duration
+                    agent.last_api_duration = api_duration
+                    # H-1: decode-only counterpart of session_completion_seconds
+                    # above, kept as a separate accumulator so the legacy
+                    # wall-clock-based session average is untouched.
+                    agent.session_decode_seconds += getattr(agent, "last_decode_duration", api_duration)
                     agent.session_total_tokens += total_tokens
                     agent.session_api_calls += 1
                     agent.session_input_tokens += canonical_usage.input_tokens
@@ -4684,6 +4724,11 @@ def run_conversation(
         "completion_tokens": agent.session_completion_tokens,
         "total_tokens": agent.session_total_tokens,
         "last_prompt_tokens": getattr(agent.context_compressor, "last_prompt_tokens", 0) or 0,
+        "last_completion_tokens": getattr(agent.context_compressor, "last_completion_tokens", 0) or 0,
+        "last_api_duration": getattr(agent, "last_api_duration", 0.0) or 0.0,
+        "session_completion_seconds": getattr(agent, "session_completion_seconds", 0.0) or 0.0,
+        "last_decode_duration": getattr(agent, "last_decode_duration", 0.0) or 0.0,
+        "session_decode_seconds": getattr(agent, "session_decode_seconds", 0.0) or 0.0,
         "logical_prompt_tokens": getattr(agent, "_last_logical_request_tokens", 0) or 0,
         "estimated_cost_usd": agent.session_estimated_cost_usd,
         "cost_status": agent.session_cost_status,
